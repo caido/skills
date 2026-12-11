@@ -487,7 +487,7 @@ id**; output is JSON unless noted. Run `--help` for full flag lists.
 | **Scopes** | `scopes` · `create-scope <name> --allow --deny` · `update-scope <id>` · `delete-scope <id>` |
 | **Filters** | `filters` · `create-filter <name> --query [--alias]` · `update-filter <id>` · `delete-filter <id>` |
 | **Environments** | `envs` · `create-env <name>` · `env-set <env> <var> <val>` · `select-env [id]` · `delete-env <id>` |
-| **Projects** | `projects` · `select-project <id>` |
+| **Projects** | `projects` · `select-project <id>` · `create-project <name> [--temporary] [--select]` |
 | **Tasks** | `tasks` · `cancel-task <id>` |
 | **Hosted files** | `hosted-files` · `delete-hosted-file <id>` |
 | **Intercept** | `intercept-status` · `intercept-enable` · `intercept-disable` |
