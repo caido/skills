@@ -729,7 +729,7 @@ async function main() {
       break;
     }
     case "create-project": {
-      if (!args[1]) { console.error("Error: project name required"); process.exit(1); }
+      if (!args[1] || args[1].startsWith("--")) { console.error("Error: project name required"); process.exit(1); }
       await cmdCreateProject(args[1], {
         temporary: args.includes("--temporary"),
         select: args.includes("--select"),
