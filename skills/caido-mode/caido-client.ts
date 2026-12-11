@@ -12,7 +12,7 @@ import { cmdSearch, cmdRecent, cmdGet, cmdGetResponse, cmdRaw, cmdExportCurl, cm
 import { cmdReplay, cmdSendRaw, cmdEdit, cmdGetSession, cmdReplayEntries, cmdEditSession, cmdReplaySessions, cmdCreateSession, cmdRenameSession, cmdMoveSession, cmdDeleteSessions, cmdReplayCollections, cmdCreateCollection, cmdRenameCollection, cmdDeleteCollection, cmdCreateAutomateSession, cmdFuzz } from "./lib/commands/replay";
 import type { ConnectionOverrides, NameChange, EditTarget } from "./lib/commands/replay";
 import { cmdFindings, cmdGetFinding, cmdCreateFinding, cmdUpdateFinding } from "./lib/commands/findings";
-import { cmdScopes, cmdCreateScope, cmdUpdateScope, cmdDeleteScope, cmdFilters, cmdCreateFilter, cmdUpdateFilter, cmdDeleteFilter, cmdEnvs, cmdCreateEnv, cmdSelectEnv, cmdEnvSet, cmdDeleteEnv, cmdProjects, cmdSelectProject, cmdHostedFiles, cmdDeleteHostedFile, cmdTasks, cmdCancelTask } from "./lib/commands/management";
+import { cmdScopes, cmdCreateScope, cmdUpdateScope, cmdDeleteScope, cmdFilters, cmdCreateFilter, cmdUpdateFilter, cmdDeleteFilter, cmdEnvs, cmdCreateEnv, cmdSelectEnv, cmdEnvSet, cmdDeleteEnv, cmdProjects, cmdSelectProject, cmdCreateProject, cmdHostedFiles, cmdDeleteHostedFile, cmdTasks, cmdCancelTask } from "./lib/commands/management";
 import { cmdInterceptStatus, cmdInterceptSet } from "./lib/commands/intercept";
 import { cmdMrRules, cmdMrCollections, cmdCreateMrRule, cmdUpdateMrRule, cmdDeleteMrRule, cmdToggleMrRule, cmdRenameMrRule, cmdMoveMrRule, cmdTestMrRule, cmdCreateMrCollection, cmdRenameMrCollection, cmdDeleteMrCollection } from "./lib/commands/matchreplace";
 import type { MrRuleOpts } from "./lib/commands/matchreplace";
@@ -244,6 +244,9 @@ Usage:
 
   projects                     List all projects
   select-project <id>          Switch active project
+  create-project <name>        Create a project
+    --temporary                Create it as a temporary project
+    --select                   Switch to it after creating it
 
 ═══════════════════════════════════════════════
  SCOPE MANAGEMENT
@@ -266,7 +269,7 @@ Usage:
   filters                      List saved filter presets
   create-filter <name>         Create a filter preset
     --query <httpql>           HTTPQL query (required)
-    --alias <alias>            Short alias for quick access
+    --alias <alias>            Short alias (default: derived from the name)
   update-filter <id>           Update a filter preset
     --name <name>              New name
     --query <httpql>           New HTTPQL query
@@ -723,6 +726,14 @@ async function main() {
     case "select-project": {
       if (!args[1]) { console.error("Error: project id required"); process.exit(1); }
       await cmdSelectProject(args[1]);
+      break;
+    }
+    case "create-project": {
+      if (!args[1]) { console.error("Error: project name required"); process.exit(1); }
+      await cmdCreateProject(args[1], {
+        temporary: args.includes("--temporary"),
+        select: args.includes("--select"),
+      });
       break;
     }
 

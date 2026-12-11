@@ -56,12 +56,22 @@ export async function cmdFilters() {
   console.log(JSON.stringify(filters, null, 2));
 }
 
+/**
+ * Alias used when create-filter is called without --alias. The API rejects a
+ * filter preset with no alias, so derive one from the name: lowercase, every run
+ * of other characters collapsed to a dash, no leading or trailing dash.
+ */
+export function aliasFromName(name: string): string {
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return slug || "filter";
+}
+
 export async function cmdCreateFilter(name: string, query: string, alias?: string) {
   const client = await getClient();
   const filter = await client.filter.create({
     name,
     clause: query,
-    alias,
+    alias: alias ?? aliasFromName(name),
   });
   console.log(JSON.stringify(filter, null, 2));
 }
@@ -154,6 +164,22 @@ export async function cmdSelectProject(projectId: string) {
   const client = await getClient();
   await client.project.select(projectId);
   console.log(JSON.stringify({ selected: projectId }, null, 2));
+}
+
+export async function cmdCreateProject(
+  name: string,
+  opts: { temporary?: boolean; select?: boolean } = {},
+) {
+  const client = await getClient();
+  const temporary = opts.temporary ?? false;
+  const project = await client.project.create({ name, temporary });
+  if (opts.select) await client.project.select(project.id);
+  console.log(JSON.stringify({
+    id: project.id,
+    name: project.name,
+    temporary,
+    selected: opts.select ?? false,
+  }, null, 2));
 }
 
 // ── Hosted Files ──
