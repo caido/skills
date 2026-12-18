@@ -2,14 +2,19 @@
 
 import { getClient } from "../client";
 import { decodeRaw, formatHttpRaw, splitRaw } from "../output";
-import {
-  CREATE_AUTOMATE_SESSION,
-  GET_AUTOMATE_SESSION,
-  START_AUTOMATE_TASK,
-  CREATE_REPLAY_SESSION_RAW,
-} from "../graphql";
+import { CREATE_AUTOMATE_SESSION, GET_AUTOMATE_SESSION, START_AUTOMATE_TASK } from "../graphql";
 import type { OutputOpts } from "../types";
-import type { ConnectionInfoInput } from "@caido/sdk-client";
+import {
+  type AnyReplaySession,
+  type Client,
+  type ConnectionInfoInput,
+  type ReplayEntryHttp,
+  type ReplayHttpRequestInput,
+  type ReplayRequestSource,
+  type ReplaySessionHttp,
+  ReplaySessionKind,
+  type ReplayTask,
+} from "@caido/sdk-client";
 
 export interface ConnectionOverrides {
   sni?: string;
@@ -149,17 +154,21 @@ export function applyRawEdits(raw: string, edits: RawEdits): string {
   return hasBody ? head + lineEnd + lineEnd + bodyPart : head;
 }
 
-async function resolveSession(client: any, idOrName: string) {
-  try {
-    const byId = await client.replay.sessions.get(idOrName);
-    if (byId) return byId;
-  } catch {}
+type ReplayResult = {
+  status: ReplayTask<typeof ReplaySessionKind.Http>["status"];
+  error: string | undefined;
+  entry: ReplayEntryHttp;
+};
+
+async function findSession(client: Client, idOrName: string): Promise<AnyReplaySession | undefined> {
+  const byId = await client.replay.session.get(idOrName).catch(() => undefined);
+  if (byId) return byId;
 
   let after: string | undefined;
   while (true) {
     const page = after
-      ? await client.replay.sessions.list().after(after).first(100)
-      : await client.replay.sessions.list().first(100);
+      ? await client.replay.session.list().after(after).first(100)
+      : await client.replay.session.list().first(100);
 
     for (const edge of page.edges) {
       if (edge.node.name === idOrName) return edge.node;
@@ -172,18 +181,38 @@ async function resolveSession(client: any, idOrName: string) {
   return undefined;
 }
 
+/** Resolve a session by id or name, exiting if it does not exist. */
+async function requireSession(client: Client, idOrName: string): Promise<AnyReplaySession> {
+  const session = await findSession(client, idOrName);
+  if (!session) {
+    console.error(`Replay session "${idOrName}" not found`);
+    process.exit(1);
+  }
+  return session;
+}
+
+/** Resolve an HTTP session by id or name, exiting if it does not exist or is of another kind. */
+async function requireHttpSession(client: Client, idOrName: string): Promise<ReplaySessionHttp> {
+  const session = await requireSession(client, idOrName);
+  if (session.kind !== ReplaySessionKind.Http) {
+    console.error(`Replay session "${idOrName}" is not an HTTP session`);
+    process.exit(1);
+  }
+  return session;
+}
+
 /**
  * Resolve a collection by id OR name to its id. Collections are referred to by
  * name in this workflow, so `--collection "My Collection"` is the norm. Returns
  * undefined if no collection matches (callers should error and tell the user to
  * create it explicitly — collection names are mandatory and never auto-created).
  */
-async function resolveCollectionId(client: any, idOrName: string): Promise<string | undefined> {
+async function findCollectionId(client: Client, idOrName: string): Promise<string | undefined> {
   let after: string | undefined;
   while (true) {
     const page = after
-      ? await client.replay.collections.list().after(after).first(100)
-      : await client.replay.collections.list().first(100);
+      ? await client.replay.collection.list().after(after).first(100)
+      : await client.replay.collection.list().first(100);
 
     for (const edge of page.edges) {
       if (edge.node.id === idOrName || edge.node.name === idOrName) return edge.node.id;
@@ -196,9 +225,8 @@ async function resolveCollectionId(client: any, idOrName: string): Promise<strin
 }
 
 /** Resolve a --collection ref to an id, exiting with guidance if it doesn't exist. */
-async function requireCollection(client: any, ref: string | undefined): Promise<string | undefined> {
-  if (!ref) return undefined;
-  const id = await resolveCollectionId(client, ref);
+async function requireCollection(client: Client, ref: string): Promise<string> {
+  const id = await findCollectionId(client, ref);
   if (!id) {
     console.error(`Collection "${ref}" not found.`);
     console.error(`List collections:  npx tsx caido-client.ts collections`);
@@ -208,65 +236,70 @@ async function requireCollection(client: any, ref: string | undefined): Promise<
   return id;
 }
 
-/** Apply a NameChange to a just-touched session, returning the effective name. */
-async function applyNameChange(client: any, sessionId: string, current: string | undefined, change: NameChange): Promise<string | undefined> {
-  if (change.kind === "rename") {
-    await client.replay.sessions.rename(sessionId, change.name);
-    return change.name;
-  }
-  return current;
+async function optionalCollection(client: Client, ref: string | undefined): Promise<string | undefined> {
+  return ref ? requireCollection(client, ref) : undefined;
 }
 
-function buildReplayOutput(sessionId: string, result: any, opts: OutputOpts, modifiedRaw?: string) {
-  const output: Record<string, any> = {
+/** Create a named HTTP session from a request in the HTTP history or a raw request. */
+async function createHttpSession(
+  client: Client,
+  request: ReplayRequestSource,
+  name: string,
+  collectionRef: string | undefined,
+): Promise<ReplaySessionHttp> {
+  const collectionId = await optionalCollection(client, collectionRef);
+  const session = await client.replay.session.create({ kind: ReplaySessionKind.Http, request, collectionId });
+  await client.replay.session.rename(session.id, name);
+  return session;
+}
+
+/** Apply a NameChange to a just-touched session, returning the effective name. */
+async function applyNameChange(client: Client, session: ReplaySessionHttp, change: NameChange): Promise<string> {
+  if (change.kind === "keep") return session.name;
+  await client.replay.session.rename(session.id, change.name);
+  return change.name;
+}
+
+/** Send through a session and wait for the entry, keeping the task outcome. */
+async function sendHttp(session: ReplaySessionHttp, request?: ReplayHttpRequestInput): Promise<ReplayResult> {
+  const task = await session.start(request);
+  const entry = await task.wait();
+  return { status: task.status, error: task.error, entry };
+}
+
+function buildReplayOutput(sessionId: string, result: ReplayResult, opts: OutputOpts, modifiedRaw?: string) {
+  const { entry } = result;
+  const output: Record<string, unknown> = {
     sessionId,
     status: result.status,
     error: result.error,
+    entryId: entry.id,
+    requestId: entry.request?.id,
   };
 
   if (modifiedRaw !== undefined && !opts.noRequest) {
     output.modifiedRequest = formatHttpRaw(modifiedRaw, opts);
   }
 
-  if (result.entry) {
-    output.entryId = result.entry.id;
-    if (result.entry.request) output.requestId = result.entry.request.id;
-    if (result.entry.response) {
-      output.response = {
-        statusCode: result.entry.response.statusCode,
-        roundtrip: result.entry.response.roundtripTime,
-        length: result.entry.response.length,
-      };
-      if (result.entry.response.raw) {
-        output.response.raw = formatHttpRaw(decodeRaw(result.entry.response.raw), opts);
-      }
-    }
+  if (entry.response) {
+    output.response = {
+      statusCode: entry.response.statusCode,
+      roundtrip: entry.response.roundtripTime,
+      length: entry.response.length,
+      ...(entry.response.raw ? { raw: formatHttpRaw(decodeRaw(entry.response.raw), opts) } : {}),
+    };
   }
 
   return output;
 }
 
-async function createRawReplaySession(
-  client: any,
-  raw: string,
-  connection: ConnectionInfoInput,
-  collectionId?: string,
-) {
-  // A session built from scratch must never carry bare-LF header endings.
-  raw = ensureHeaderCrlf(raw);
-  const input: Record<string, any> = {
-    kind: "HTTP", // required since Caido 0.57 (ReplaySessionKind)
-    requestSource: {
-      raw: {
-        connectionInfo: connection,
-        raw: Buffer.from(raw, "utf-8").toString("base64"),
-      },
-    },
-  };
-  if (collectionId) input.collectionId = collectionId;
-
-  const createResult = await client.graphql.mutation(CREATE_REPLAY_SESSION_RAW, { input });
-  return (createResult as any).createReplaySession.session;
+async function requireHistoryRequest(client: Client, requestId: string) {
+  const original = await client.request.get(requestId, { raw: true });
+  if (!original) {
+    console.error(`Request ${requestId} not found`);
+    process.exit(1);
+  }
+  return original.request;
 }
 
 // -- Replay --
@@ -280,34 +313,18 @@ export async function cmdReplay(
   collectionRef?: string,
 ) {
   const client = await getClient();
-  const original = await client.request.get(requestId, { raw: true });
-  if (!original) {
-    console.error(`Request ${requestId} not found`);
-    process.exit(1);
-  }
+  const original = await requireHistoryRequest(client, requestId);
 
-  const collectionId = await requireCollection(client, collectionRef);
-  const createOpts: any = { requestSource: { id: requestId } };
-  if (collectionId) createOpts.collectionId = collectionId;
-  const session = await client.replay.sessions.create(createOpts);
-  await client.replay.sessions.rename(session.id, name);
-
-  let raw = rawOverride ? await resolveRaw(rawOverride) : decodeRaw(original.request.raw);
+  // A user-supplied raw override is normalized to CRLF header endings.
+  const raw = rawOverride ? ensureHeaderCrlf(await resolveRaw(rawOverride)) : decodeRaw(original.raw);
   if (!raw) {
     console.error("No raw data for this request");
     process.exit(1);
   }
-  // A user-supplied raw override is normalized to CRLF header endings.
-  if (rawOverride) raw = ensureHeaderCrlf(raw);
 
-  const connection = buildConnection(
-    original.request.host,
-    original.request.port,
-    original.request.isTls,
-    overrides,
-  );
-
-  const result = await client.replay.send(session.id, { raw, connection });
+  const session = await createHttpSession(client, { requestId }, name, collectionRef);
+  const connection = buildConnection(original.host, original.port, original.isTls, overrides);
+  const result = await sendHttp(session, { raw, connection });
   console.log(JSON.stringify({ sessionName: name, ...buildReplayOutput(session.id, result, opts) }, null, 2));
 }
 
@@ -322,15 +339,14 @@ export async function cmdSendRaw(
   collectionRef?: string,
 ) {
   const client = await getClient();
-  // Normalize header line endings once so the session and the sent bytes match.
-  raw = ensureHeaderCrlf(await resolveRaw(raw));
+  // A session built from scratch must never carry bare-LF header endings.
+  const request = {
+    raw: ensureHeaderCrlf(await resolveRaw(raw)),
+    connection: buildConnection(host, port, tls, overrides),
+  };
 
-  const collectionId = await requireCollection(client, collectionRef);
-  const connection = buildConnection(host, port, tls, overrides);
-  const session = await createRawReplaySession(client, raw, connection, collectionId);
-  await client.replay.sessions.rename(session.id, name);
-
-  const result = await client.replay.send(session.id, { raw, connection });
+  const session = await createHttpSession(client, request, name, collectionRef);
+  const result = await sendHttp(session);
   console.log(JSON.stringify({ sessionName: name, ...buildReplayOutput(session.id, result, opts) }, null, 2));
 }
 
@@ -348,13 +364,9 @@ export async function cmdEdit(
   overrides?: ConnectionOverrides,
 ) {
   const client = await getClient();
-  const original = await client.request.get(requestId, { raw: true });
-  if (!original) {
-    console.error(`Request ${requestId} not found`);
-    process.exit(1);
-  }
+  const original = await requireHistoryRequest(client, requestId);
 
-  const raw = decodeRaw(original.request.raw);
+  const raw = decodeRaw(original.raw);
   if (!raw) {
     console.error("No raw data for this request");
     process.exit(1);
@@ -362,59 +374,38 @@ export async function cmdEdit(
 
   const modifiedRaw = applyRawEdits(raw, edits);
 
-  let sessionId: string;
-  let sessionName: string | undefined;
+  let session: ReplaySessionHttp;
+  let sessionName: string;
   if (target.kind === "new") {
-    const collectionId = await requireCollection(client, target.collectionRef);
-    const session = await client.replay.sessions.create({
-      requestSource: { id: requestId },
-      ...(collectionId ? { collectionId } : {}),
-    });
-    await client.replay.sessions.rename(session.id, target.name);
-    sessionId = session.id;
+    session = await createHttpSession(client, { requestId }, target.name, target.collectionRef);
     sessionName = target.name;
   } else {
-    const session = await resolveSession(client, target.ref);
-    if (!session) {
-      console.error(`Replay session "${target.ref}" not found`);
-      process.exit(1);
-    }
-    sessionId = session.id;
-    sessionName = await applyNameChange(client, session.id, session.name, target.nameChange);
+    session = await requireHttpSession(client, target.ref);
+    sessionName = await applyNameChange(client, session, target.nameChange);
   }
 
-  const connection = buildConnection(
-    original.request.host,
-    original.request.port,
-    original.request.isTls,
-    overrides,
-  );
+  const connection = buildConnection(original.host, original.port, original.isTls, overrides);
+  const result = await sendHttp(session, { raw: modifiedRaw, connection });
+  console.log(JSON.stringify({ sessionName, ...buildReplayOutput(session.id, result, opts, modifiedRaw) }, null, 2));
+}
 
-  const result = await client.replay.send(sessionId, { raw: modifiedRaw, connection });
-  console.log(JSON.stringify({ sessionName, ...buildReplayOutput(sessionId, result, opts, modifiedRaw) }, null, 2));
+async function getActiveEntry(client: Client, session: ReplaySessionHttp): Promise<ReplayEntryHttp | undefined> {
+  if (!session.activeEntryId) return undefined;
+  return client.replay.entry.get(session.activeEntryId, ReplaySessionKind.Http);
 }
 
 export async function cmdGetSession(sessionIdOrName: string, opts: OutputOpts) {
   const client = await getClient();
-  const session = await resolveSession(client, sessionIdOrName);
-  if (!session) {
-    console.error(`Replay session "${sessionIdOrName}" not found`);
-    process.exit(1);
-  }
+  const session = await requireHttpSession(client, sessionIdOrName);
+  const activeEntry = await getActiveEntry(client, session);
 
-  const output: Record<string, any> = {
+  console.log(JSON.stringify({
     id: session.id,
     name: session.name,
     collectionId: session.collectionId,
     activeEntryId: session.activeEntryId,
-  };
-
-  if (session.activeEntryId) {
-    const entry = await client.replay.entries.get(session.activeEntryId);
-    if (entry) output.activeEntry = formatReplayEntry(entry, opts, true);
-  }
-
-  console.log(JSON.stringify(output, null, 2));
+    ...(activeEntry ? { activeEntry: formatReplayEntry(activeEntry, opts, true) } : {}),
+  }, null, 2));
 }
 
 export async function cmdReplayEntries(
@@ -424,17 +415,10 @@ export async function cmdReplayEntries(
   includeRaw: boolean,
 ) {
   const client = await getClient();
-  const session = await resolveSession(client, sessionIdOrName);
-  if (!session) {
-    console.error(`Replay session "${sessionIdOrName}" not found`);
-    process.exit(1);
-  }
+  const session = await requireHttpSession(client, sessionIdOrName);
 
-  const connection = await session.entries()
-    .includeRaw(includeRaw ? { request: true, response: true, replay: true } : false)
-    .first(limit);
-
-  const results = connection.edges.map((e: any) => formatReplayEntry(e.node, opts, includeRaw));
+  const connection = await session.entries().includeRaw(includeRaw).first(limit);
+  const results = connection.edges.map((edge) => formatReplayEntry(edge.node, opts, includeRaw));
 
   console.log(JSON.stringify({
     sessionId: session.id,
@@ -453,97 +437,79 @@ export async function cmdEditSession(
   overrides?: ConnectionOverrides,
 ) {
   const client = await getClient();
-  const session = await resolveSession(client, sessionIdOrName);
-  if (!session) {
-    console.error(`Replay session "${sessionIdOrName}" not found`);
-    process.exit(1);
-  }
+  const session = await requireHttpSession(client, sessionIdOrName);
 
-  if (!session.activeEntryId) {
+  const entry = await getActiveEntry(client, session);
+  if (!entry) {
     console.error(`Session ${session.id} has no active entry`);
-    process.exit(1);
-  }
-
-  const entry = await client.replay.entries.get(session.activeEntryId);
-  if (!entry?.raw) {
-    console.error(`Could not get raw data for active entry ${session.activeEntryId}`);
     process.exit(1);
   }
 
   const raw = decodeRaw(entry.raw);
   if (!raw) {
-    console.error("No raw data for the active entry");
+    console.error(`No raw data for the active entry ${entry.id}`);
     process.exit(1);
   }
 
   const modifiedRaw = applyRawEdits(raw, edits);
-  const connection = buildConnection(
-    entry.connection.host,
-    entry.connection.port,
-    entry.connection.isTLS,
-    overrides,
-  );
+  const connection = buildConnection(entry.connection.host, entry.connection.port, entry.connection.isTLS, overrides);
 
-  const result = await client.replay.send(session.id, { raw: modifiedRaw, connection });
-  const sessionName = await applyNameChange(client, session.id, session.name, nameChange);
+  const result = await sendHttp(session, { raw: modifiedRaw, connection });
+  const sessionName = await applyNameChange(client, session, nameChange);
   console.log(JSON.stringify({ sessionName, ...buildReplayOutput(session.id, result, opts, modifiedRaw) }, null, 2));
 }
 
-function formatReplayEntry(entry: any, opts: OutputOpts, includeRaw: boolean) {
-  const output: Record<string, any> = {
+function formatReplayEntry(entry: ReplayEntryHttp, opts: OutputOpts, includeRaw: boolean) {
+  const { connection, request, response } = entry;
+  return {
     id: entry.id,
     sessionId: entry.sessionId,
     createdAt: entry.createdAt,
     error: entry.error,
-    connection: entry.connection ? {
-      host: entry.connection.host,
-      port: entry.connection.port,
-      isTLS: entry.connection.isTLS,
-      ...(entry.connection.SNI ? { SNI: entry.connection.SNI } : {}),
-    } : undefined,
+    connection: {
+      host: connection.host,
+      port: connection.port,
+      isTLS: connection.isTLS,
+      ...(connection.SNI ? { SNI: connection.SNI } : {}),
+    },
+    ...(includeRaw && entry.raw ? { raw: formatHttpRaw(decodeRaw(entry.raw), opts) } : {}),
+    ...(request ? {
+      request: {
+        id: request.id,
+        method: request.method,
+        host: request.host,
+        port: request.port,
+        path: request.path,
+        query: request.query || undefined,
+        isTls: request.isTls,
+        ...(includeRaw && request.raw ? { raw: formatHttpRaw(decodeRaw(request.raw), opts) } : {}),
+      },
+    } : {}),
+    ...(response ? {
+      response: {
+        statusCode: response.statusCode,
+        roundtrip: response.roundtripTime,
+        length: response.length,
+        ...(includeRaw && response.raw ? { raw: formatHttpRaw(decodeRaw(response.raw), opts) } : {}),
+      },
+    } : {}),
   };
-
-  if (entry.request) {
-    output.request = {
-      id: entry.request.id,
-      method: entry.request.method,
-      host: entry.request.host,
-      port: entry.request.port,
-      path: entry.request.path,
-      query: entry.request.query || undefined,
-      isTls: entry.request.isTls,
-    };
-  }
-
-  if (entry.response) {
-    output.response = {
-      statusCode: entry.response.statusCode,
-      roundtrip: entry.response.roundtripTime,
-      length: entry.response.length,
-    };
-  }
-
-  if (includeRaw) {
-    if (entry.raw) output.raw = formatHttpRaw(decodeRaw(entry.raw), opts);
-    if (entry.request?.raw) output.request.raw = formatHttpRaw(decodeRaw(entry.request.raw), opts);
-    if (entry.response?.raw) output.response.raw = formatHttpRaw(decodeRaw(entry.response.raw), opts);
-  }
-
-  return output;
 }
 
 // -- Pagination helper --
 
-async function paginateSdkList<T>(
-  fetchPage: (after: string | undefined, want: number) => Promise<{
-    edges: Array<{ node: T }>;
-    pageInfo: { hasNextPage: boolean; endCursor?: string | null };
-  }>,
-  mapNode: (node: T) => any,
+type Page<T> = {
+  edges: Array<{ node: T }>;
+  pageInfo: { hasNextPage: boolean; endCursor?: string | null };
+};
+
+async function paginateSdkList<T, R>(
+  fetchPage: (after: string | undefined, want: number) => PromiseLike<Page<T>>,
+  mapNode: (node: T) => R,
   limit?: number,
-): Promise<{ results: any[]; truncated: boolean }> {
+): Promise<{ results: R[]; truncated: boolean }> {
   const cap = limit && limit > 0 ? limit : 2000;
-  const results: any[] = [];
+  const results: R[] = [];
   let after: string | undefined;
   let truncated = false;
   while (results.length < cap) {
@@ -565,9 +531,9 @@ export async function cmdReplaySessions(limit?: number) {
   // recently-created sessions on later pages. Paginate fully (capped) by default.
   const { results, truncated } = await paginateSdkList(
     (after, want) => after
-      ? client.replay.sessions.list().after(after).first(want)
-      : client.replay.sessions.list().first(want),
-    (n: any) => ({ id: n.id, name: n.name, collectionId: n.collectionId, activeEntryId: n.activeEntryId }),
+      ? client.replay.session.list().after(after).first(want)
+      : client.replay.session.list().first(want),
+    (n) => ({ id: n.id, name: n.name, kind: n.kind, collectionId: n.collectionId, activeEntryId: n.activeEntryId }),
     limit,
   );
   console.log(JSON.stringify({ results, count: results.length, ...(truncated ? { truncated: true } : {}) }, null, 2));
@@ -575,39 +541,22 @@ export async function cmdReplaySessions(limit?: number) {
 
 export async function cmdCreateSession(requestId: string, name: string, collectionRef?: string) {
   const client = await getClient();
-  const collectionId = await requireCollection(client, collectionRef);
-  const session = await client.replay.sessions.create({
-    requestSource: { id: requestId },
-    ...(collectionId ? { collectionId } : {}),
-  });
-  await client.replay.sessions.rename(session.id, name);
-  console.log(JSON.stringify({
-    id: session.id,
-    name,
-    collectionId: session.collectionId ?? collectionId ?? null,
-  }, null, 2));
+  const session = await createHttpSession(client, { requestId }, name, collectionRef);
+  console.log(JSON.stringify({ id: session.id, name, collectionId: session.collectionId }, null, 2));
 }
 
 export async function cmdRenameSession(sessionRef: string, name: string) {
   const client = await getClient();
-  const session = await resolveSession(client, sessionRef);
-  if (!session) {
-    console.error(`Replay session "${sessionRef}" not found`);
-    process.exit(1);
-  }
-  await client.replay.sessions.rename(session.id, name);
+  const session = await requireSession(client, sessionRef);
+  await client.replay.session.rename(session.id, name);
   console.log(JSON.stringify({ id: session.id, name, renamed: true }, null, 2));
 }
 
 export async function cmdMoveSession(sessionRef: string, collectionRef: string) {
   const client = await getClient();
-  const session = await resolveSession(client, sessionRef);
-  if (!session) {
-    console.error(`Replay session "${sessionRef}" not found`);
-    process.exit(1);
-  }
+  const session = await requireSession(client, sessionRef);
   const collectionId = await requireCollection(client, collectionRef);
-  const moved = await client.replay.sessions.move(session.id, collectionId!);
+  const moved = await client.replay.session.move(session.id, collectionId);
   console.log(JSON.stringify({
     id: moved.id,
     name: moved.name,
@@ -618,7 +567,7 @@ export async function cmdMoveSession(sessionRef: string, collectionRef: string) 
 
 export async function cmdDeleteSessions(ids: string[]) {
   const client = await getClient();
-  await client.replay.sessions.delete(ids);
+  await client.replay.session.delete(ids);
   console.log(JSON.stringify({ deleted: ids }, null, 2));
 }
 
@@ -628,9 +577,9 @@ export async function cmdReplayCollections(limit?: number) {
   const client = await getClient();
   const { results, truncated } = await paginateSdkList(
     (after, want) => after
-      ? client.replay.collections.list().after(after).first(want)
-      : client.replay.collections.list().first(want),
-    (n: any) => ({ id: n.id, name: n.name }),
+      ? client.replay.collection.list().after(after).first(want)
+      : client.replay.collection.list().first(want),
+    (n) => ({ id: n.id, name: n.name }),
     limit,
   );
   console.log(JSON.stringify({ results, count: results.length, ...(truncated ? { truncated: true } : {}) }, null, 2));
@@ -638,21 +587,21 @@ export async function cmdReplayCollections(limit?: number) {
 
 export async function cmdCreateCollection(name: string) {
   const client = await getClient();
-  const collection = await client.replay.collections.create({ name });
+  const collection = await client.replay.collection.create({ name });
   console.log(JSON.stringify({ id: collection.id, name: collection.name }, null, 2));
 }
 
 export async function cmdRenameCollection(collectionRef: string, name: string) {
   const client = await getClient();
   const collectionId = await requireCollection(client, collectionRef);
-  await client.replay.collections.rename(collectionId!, name);
+  await client.replay.collection.rename(collectionId, name);
   console.log(JSON.stringify({ id: collectionId, name, renamed: true }, null, 2));
 }
 
 export async function cmdDeleteCollection(collectionRef: string) {
   const client = await getClient();
   const collectionId = await requireCollection(client, collectionRef);
-  await client.replay.collections.delete(collectionId!);
+  await client.replay.collection.delete(collectionId);
   console.log(JSON.stringify({ deleted: collectionId }, null, 2));
 }
 

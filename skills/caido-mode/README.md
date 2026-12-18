@@ -314,7 +314,7 @@ Sections: `req-method req-path req-query req-body req-first-line req-header req-
 
 ## Architecture
 
-Built on `@caido/sdk-client` v0.2.0+. Multi-file architecture with clean separation:
+Built on `@caido/sdk-client` v0.6.0+, which supports Caido 0.59.1 and newer. Multi-file architecture with clean separation:
 
 - **High-level SDK methods** for most features (requests, replay, findings, scopes, filters, environments, projects, hosted files, tasks, user)
 - **`client.graphql.query()`/`mutation()`** with `gql` tagged templates for features not yet in SDK (intercept, plugins, automate/fuzz, **match & replace**)
