@@ -498,7 +498,7 @@ id**; output is JSON unless noted. Run `--help` for full flag lists.
 
 ## Architecture
 
-Built on `@caido/sdk-client` v0.2.0+. No raw `fetch` — high-level SDK methods plus
+Built on `@caido/sdk-client` v0.6.0+, which supports Caido 0.59.1 and newer. No raw `fetch` — high-level SDK methods plus
 `client.graphql.query/mutation` with `gql` documents for the few features the SDK doesn't expose.
 
 ```
